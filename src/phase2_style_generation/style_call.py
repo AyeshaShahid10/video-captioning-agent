@@ -1,45 +1,42 @@
 """
 Phase 2 — Step: Generate one styled caption per requested style.
 
-Uses gpt-oss-120b, whose Harmony output format keeps reasoning and the
-final answer in separate channels — unlike Kimi, which mixes them into
-one content stream and can burn the entire token budget on reasoning.
-
-Style calls run concurrently (one thread per style) since there's no
-rule against parallel API calls, and it keeps total runtime well under
-the 10-minute budget even with ~12 hidden clips.
+Style calls run concurrently (one thread per style). Each call is grounded
+in the structured Phase 1 scene report (not a raw prose blob) to reduce
+hallucination.
 """
 
 import os
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
 
 from src.phase2_style_generation.prompts import STYLE_GUIDANCE, SYSTEM_PROMPT_TEMPLATE
+from src.phase1_perception.vision_call import format_scene_summary
 
 STYLE_MODEL = "accounts/fireworks/models/gpt-oss-120b"
 MAX_TOKENS = 1500
-REQUEST_TIMEOUT_SECONDS = 60  # safety net so one hung call can't stall the batch
+REQUEST_TIMEOUT_SECONDS = 60
 
 
-def generate_captions(scene_report: str, styles: list[str], task_id: str) -> dict:
+def generate_captions(scene_report: dict, styles: list[str], task_id: str) -> dict:
     client = OpenAI(
         api_key=os.environ["FIREWORKS_API_KEY"],
         base_url=os.environ["FIREWORKS_BASE_URL"],
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
 
+    scene_summary = format_scene_summary(scene_report)
+
     valid_styles = [s for s in styles if s in STYLE_GUIDANCE]
-    skipped = [s for s in styles if s not in STYLE_GUIDANCE]
-    for style in skipped:
+    for style in [s for s in styles if s not in STYLE_GUIDANCE]:
         print(f"[style_call] Unknown style '{style}' for task {task_id}, skipping.")
 
     captions = {}
-
-    # Run all style calls for this task in parallel instead of one-by-one.
     with ThreadPoolExecutor(max_workers=len(valid_styles) or 1) as executor:
         future_to_style = {
-            executor.submit(_generate_one_caption, client, scene_report, style, task_id): style
+            executor.submit(_generate_one_caption, client, scene_summary, style, task_id): style
             for style in valid_styles
         }
         for future in as_completed(future_to_style):
@@ -48,17 +45,16 @@ def generate_captions(scene_report: str, styles: list[str], task_id: str) -> dic
                 captions[style] = future.result()
             except Exception as e:
                 print(f"[style_call] Thread for '{style}' on task {task_id} raised: {e}")
-                captions[style] = f"A video showing the scene described: {scene_report[:80]}..."
+                captions[style] = _fallback_caption(scene_summary)
 
     return captions
 
 
-def _generate_one_caption(client: OpenAI, scene_report: str, style: str, task_id: str) -> str:
+def _generate_one_caption(client: OpenAI, scene_summary: str, style: str, task_id: str) -> str:
     system_prompt = SYSTEM_PROMPT_TEMPLATE.format(style_guidance=STYLE_GUIDANCE[style])
-
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"Scene report:\n{scene_report}"},
+        {"role": "user", "content": f"Scene summary:\n{scene_summary}"},
     ]
 
     last_error = None
@@ -84,5 +80,13 @@ def _generate_one_caption(client: OpenAI, scene_report: str, style: str, task_id
         except Exception as e:
             last_error = e
 
+        if attempt == 0:
+            time.sleep(1)
+
     print(f"[style_call] Failed for '{style}' on task {task_id} after 2 attempts: {last_error}")
-    return f"A video showing the scene described: {scene_report[:80]}..."
+    return _fallback_caption(scene_summary)
+
+
+def _fallback_caption(scene_summary: str) -> str:
+    first_line = scene_summary.split("\n")[0].replace("Setting: ", "")
+    return f"A video showing {first_line}."

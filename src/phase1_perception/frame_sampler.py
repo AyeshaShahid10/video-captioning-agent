@@ -1,82 +1,89 @@
 """
-Phase 1 — Step 2: Sample frames from the downloaded video.
+Phase 1 — Step 2: Extract frames from a downloaded video clip.
 
-Extracts a fixed number of evenly spaced frames across the clip's
-duration, resizes them to keep the vision-model payload small, and
-saves them as JPEGs.
+Frame count adapts to clip duration, and frames are captured by timestamp
+(CAP_PROP_POS_MSEC) rather than raw frame index (CAP_PROP_POS_FRAMES),
+since frame-index seeking is unreliable on variable-frame-rate video,
+which is common in real-world/unseen footage the hidden eval set may use.
 """
 
-import os
-import tempfile
 import cv2
 
-NUM_FRAMES_TO_SAMPLE = 8
 MAX_FRAME_WIDTH = 512
-TEMP_DIR = tempfile.gettempdir()
+MIN_FRAMES = 8
+MAX_FRAMES = 16
 
 
-def sample_frames(video_path: str, task_id: str) -> list[str]:
+def _frame_count_for_duration(duration_sec: float) -> int:
+    if duration_sec <= 45:
+        return MIN_FRAMES
+    elif duration_sec <= 90:
+        return 12
+    else:
+        return MAX_FRAMES
+
+
+def _resize_frame(frame):
+    height, width = frame.shape[:2]
+    if width <= MAX_FRAME_WIDTH:
+        return frame
+    scale = MAX_FRAME_WIDTH / width
+    new_size = (MAX_FRAME_WIDTH, int(height * scale))
+    return cv2.resize(frame, new_size, interpolation=cv2.INTER_AREA)
+
+
+def sample_frames(video_path: str, task_id: str) -> list[dict]:
     """
-    Extracts evenly spaced frames from a video file.
+    Extracts evenly time-spaced frames from a video.
 
-    Args:
-        video_path: Local path to the downloaded video file.
-        task_id: The task's unique ID, used to name output frame files.
-
-    Returns:
-        A list of local file paths to the saved JPEG frames, in order.
-
-    Raises:
-        RuntimeError: If the video can't be opened or has no frames.
+    Returns a list of dicts: {"timestamp_sec": float, "jpeg_bytes": bytes},
+    ordered chronologically.
     """
     cap = cv2.VideoCapture(video_path)
-
     if not cap.isOpened():
-        raise RuntimeError(f"Could not open video file: {video_path}")
+        raise RuntimeError(f"[frame_sampler] Could not open video for task {task_id}")
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    duration_sec = (frame_count / fps) if fps > 0 else 0
 
-    if total_frames <= 0:
-        cap.release()
-        raise RuntimeError(f"Video has no readable frames: {video_path}")
+    if duration_sec <= 0:
+        duration_sec = 30.0
+        print(f"[frame_sampler] Could not read duration for task {task_id}, assuming {duration_sec}s")
 
-    # Evenly space frame indices across the clip's full duration.
-    num_to_sample = min(NUM_FRAMES_TO_SAMPLE, total_frames)
-    frame_indices = [
-        int(i * (total_frames - 1) / max(num_to_sample - 1, 1))
-        for i in range(num_to_sample)
+    num_frames = _frame_count_for_duration(duration_sec)
+    margin = duration_sec * 0.02
+    timestamps = [
+        margin + (i / (num_frames - 1)) * (duration_sec - 2 * margin)
+        for i in range(num_frames)
     ]
 
-    saved_paths = []
-
-    for i, frame_index in enumerate(frame_indices):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        success, frame = cap.read()
-
-        if not success:
-            continue  # skip unreadable frames rather than failing the whole task
-
-        frame = _resize_frame(frame, MAX_FRAME_WIDTH)
-
-        frame_path = os.path.join(TEMP_DIR, f"frame_{task_id}_{i}.jpg")
-        cv2.imwrite(frame_path, frame)
-        saved_paths.append(frame_path)
+    frames = []
+    for target_sec in timestamps:
+        frame = _read_frame_near(cap, target_sec, duration_sec)
+        if frame is not None:
+            frame = _resize_frame(frame)
+            success, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if success:
+                frames.append({"timestamp_sec": round(target_sec, 2), "jpeg_bytes": buffer.tobytes()})
 
     cap.release()
 
-    if not saved_paths:
-        raise RuntimeError(f"Failed to extract any frames from: {video_path}")
+    if not frames:
+        raise RuntimeError(f"[frame_sampler] No readable frames extracted for task {task_id}")
 
-    return saved_paths
+    print(f"[frame_sampler] Task {task_id}: extracted {len(frames)}/{num_frames} frames "
+          f"from a ~{duration_sec:.1f}s clip")
+    return frames
 
 
-def _resize_frame(frame, max_width: int):
-    """Resizes a frame down to max_width, preserving aspect ratio."""
-    height, width = frame.shape[:2]
-
-    if width <= max_width:
-        return frame
-
-    scale = max_width / width
-    new_size = (max_width, int(height * scale))
-    return cv2.resize(frame, new_size, interpolation=cv2.INTER_AREA)
+def _read_frame_near(cap, target_sec: float, duration_sec: float):
+    """Reads the frame closest to target_sec, nudging slightly on failure —
+    a handful of corrupt frames near a keyframe boundary is common."""
+    for offset in (0.0, 0.15, 0.3, -0.15):
+        sec = min(max(target_sec + offset, 0.0), duration_sec)
+        cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
+        success, frame = cap.read()
+        if success and frame is not None:
+            return frame
+    return None

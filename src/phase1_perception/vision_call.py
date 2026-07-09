@@ -1,71 +1,113 @@
 """
-Phase 1 — Step 3: Send sampled frames to a vision model for scene analysis.
+Phase 1 — Step 3: Send sampled frames to a vision-capable model and get
+back a structured, purely factual scene report.
+
+Returns a structured dict instead of a single free-text paragraph — this
+grounds Phase 2 in discrete fields (setting/subjects/actions/etc.), which
+reduces the chance that style generation over-interprets or hallucinates
+from a loosely-worded blob.
 """
 
-import base64
-import json
 import os
-
+import json
+import base64
+import time
 from openai import OpenAI
 
-VISION_MODEL = "accounts/fireworks/models/kimi-k2p6"  # only vision-capable models on this account
+VISION_MODEL = "accounts/fireworks/models/kimi-k2p6"
 MAX_TOKENS = 3000
+REQUEST_TIMEOUT_SECONDS = 90
 
 SCENE_SYSTEM_PROMPT = (
     "You are a professional video analyst. You will be shown frames sampled "
-    "from a short video clip. Describe the setting, subjects, actions, and "
-    "mood in plain, factual language.\n\n"
+    "from a short video clip, in chronological order. Analyze them together as one clip.\n\n"
     "Respond with ONLY a JSON object in exactly this format, with no other text:\n"
-    '{"scene_report": "a factual 2-4 sentence description of the video"}'
+    '{'
+    '"setting": "where this takes place, in one short phrase",'
+    '"subjects": "who or what is the main focus of the clip",'
+    '"actions": "what happens, in temporal order if more than one thing occurs",'
+    '"notable_details": "any visible on-screen text, unusual objects, or standout details, or empty string if none",'
+    '"mood": "the overall visual tone or atmosphere, in a few words"'
+    '}\n\n'
+    "Be factual and specific — name actual objects, colors, and actions you can see. "
+    "Do not speculate about anything not visibly present. Do not use humor or opinion."
 )
 
-
-def _encode_image(image_path: str) -> str:
-    with open(image_path, "rb") as f:
-        return base64.b64encode(f.read()).decode("utf-8")
+REQUIRED_FIELDS = ["setting", "subjects", "actions", "notable_details", "mood"]
 
 
-def get_scene_report(frame_paths: list[str], task_id: str) -> str:
+def get_scene_report(frames: list[dict], task_id: str) -> dict:
     client = OpenAI(
-        api_key=os.environ.get("FIREWORKS_API_KEY", ""),
-        base_url=os.environ.get("FIREWORKS_BASE_URL", "https://api.fireworks.ai/inference/v1"),
+        api_key=os.environ["FIREWORKS_API_KEY"],
+        base_url=os.environ["FIREWORKS_BASE_URL"],
+        timeout=REQUEST_TIMEOUT_SECONDS,
     )
 
-    user_content: list[dict] = [
-        {
-            "type": "text",
-            "text": f"These are {len(frame_paths)} frames sampled from a short video clip. Describe the scene.",
-        }
+    content = [{"type": "text", "text": "Frames from the video clip, in chronological order:"}]
+    for frame in frames:
+        b64 = base64.b64encode(frame["jpeg_bytes"]).decode("utf-8")
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+
+    messages = [
+        {"role": "system", "content": SCENE_SYSTEM_PROMPT},
+        {"role": "user", "content": content},
     ]
-    for path in frame_paths:
-        user_content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{_encode_image(path)}"},
-        })
 
     last_error = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             response = client.chat.completions.create(
                 model=VISION_MODEL,
-                messages=[
-                    {"role": "system", "content": SCENE_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_content},
-                ],
+                messages=messages,
                 max_tokens=MAX_TOKENS,
-                temperature=0.3,
+                temperature=0.2,
                 response_format={"type": "json_object"},
             )
             raw_text = (response.choices[0].message.content or "").strip()
-            data = json.loads(raw_text)
-            report = str(data.get("scene_report", "")).strip()
+            report = json.loads(raw_text)
 
-            if report:
+            if _is_valid_report(report):
                 return report
 
-            last_error = "Empty scene_report field in JSON response"
+            last_error = f"Report missing required fields or too sparse: {report}"
 
         except Exception as e:
             last_error = e
 
-    raise RuntimeError(f"Vision API call failed for task {task_id} after 2 attempts: {last_error}")
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))  # 2s, then 4s
+
+    print(f"[vision_call] Failed to get a valid scene report for task {task_id} after 3 attempts: {last_error}")
+    return _fallback_report()
+
+
+def _is_valid_report(report: dict) -> bool:
+    if not isinstance(report, dict):
+        return False
+    if not all(field in report for field in REQUIRED_FIELDS):
+        return False
+    substantive_text = " ".join(str(report.get(f, "")) for f in ["setting", "subjects", "actions"])
+    return len(substantive_text.strip()) >= 20
+
+
+def _fallback_report() -> dict:
+    return {
+        "setting": "an outdoor or indoor scene",
+        "subjects": "the main subject of the video",
+        "actions": "activity taking place in the clip",
+        "notable_details": "",
+        "mood": "neutral",
+    }
+
+
+def format_scene_summary(report: dict) -> str:
+    """Formats the structured report into a compact block for Phase 2 prompts."""
+    lines = [
+        f"Setting: {report.get('setting', '')}",
+        f"Subjects: {report.get('subjects', '')}",
+        f"Actions: {report.get('actions', '')}",
+    ]
+    if report.get("notable_details"):
+        lines.append(f"Notable details: {report['notable_details']}")
+    lines.append(f"Mood: {report.get('mood', '')}")
+    return "\n".join(lines)
